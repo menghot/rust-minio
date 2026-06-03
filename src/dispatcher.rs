@@ -1,0 +1,103 @@
+use bytes::Bytes;
+use tokio::sync::{mpsc, oneshot};
+use anyhow::anyhow;
+
+pub struct ShardRequest {
+    pub object_id: String,
+    pub shard_index: usize,
+    pub data: Bytes,
+    pub reply: oneshot::Sender<anyhow::Result<()>>,
+}
+
+/// 为存储节点建立长连接，并循环发送分片
+pub async fn spawn_node_sender(addr: String) -> anyhow::Result<mpsc::Sender<ShardRequest>> {
+    use tokio::net::TcpStream;
+    use tokio_util::codec::{FramedWrite, LengthDelimitedCodec};
+    use futures::SinkExt;
+    use crate::protocol::ShardFrame;
+
+    let stream = TcpStream::connect(&addr).await?;
+    let codec = LengthDelimitedCodec::builder()
+        .max_frame_length(256 * 1024 * 1024)
+        .new_codec();
+    let mut framed = FramedWrite::new(stream, codec);
+
+    let (tx, mut rx) = mpsc::channel::<ShardRequest>(256);
+
+    tokio::spawn(async move {
+        while let Some(req) = rx.recv().await {
+            let header = ShardFrame {
+                object_id: req.object_id,
+                shard_index: req.shard_index,
+                is_parity: false,
+            };
+            let header_bytes = bincode::serialize(&header).unwrap();
+            let mut frame = bytes::BytesMut::with_capacity(header_bytes.len() + req.data.len());
+            frame.extend_from_slice(&header_bytes);
+            frame.extend_from_slice(&req.data);
+
+            let res = framed.send(frame.freeze()).await;
+            let _ = req.reply.send(res.map_err(|e| anyhow::anyhow!(e)));
+        }
+    });
+
+    Ok(tx)
+}
+
+pub struct QuorumResult {
+    pub success_count: usize,
+    pub total_count: usize,
+}
+
+/// 通过预先建立的节点连接发送分片
+pub async fn dispatch_with_quorum(
+    object_id: String,
+    shards: Vec<Bytes>,
+    senders: &[mpsc::Sender<ShardRequest>],
+    min_success: usize,
+) -> anyhow::Result<QuorumResult> {
+    let total = shards.len();
+    assert_eq!(total, senders.len());
+
+    let mut futures = Vec::new();
+
+    for (i, shard) in shards.into_iter().enumerate() {
+        let tx = senders[i].clone();
+        let obj = object_id.clone();
+        let (reply_tx, reply_rx) = oneshot::channel();
+
+        let req = ShardRequest {
+            object_id: obj,
+            shard_index: i,
+            data: shard,
+            reply: reply_tx,
+        };
+        tx.send(req).await?;
+        futures.push(reply_rx);
+    }
+
+    let mut success = 0;
+    let mut errors = 0;
+    let max_errors = total - min_success;
+
+    for (i, reply) in futures.into_iter().enumerate() {
+        match reply.await? {
+            Ok(()) => {
+                success += 1;
+                println!("[Quorum] 分片 {} 成功", i);
+                if success >= min_success {
+                    return Ok(QuorumResult { success_count: success, total_count: total });
+                }
+            }
+            Err(e) => {
+                errors += 1;
+                eprintln!("[Quorum] 分片 {} 失败: {}", i, e);
+                if errors > max_errors {
+                    anyhow::bail!("分发失败: {} 个错误，无法达到法定人数", errors);
+                }
+            }
+        }
+    }
+
+    Err(anyhow!("未知错误：分发意外结束"))
+}
