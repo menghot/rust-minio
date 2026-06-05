@@ -1,4 +1,5 @@
-.PHONY: all build clean start-nodes stop-nodes test-upload full-test help
+.PHONY: all build clean start-nodes stop-nodes test-upload full-test help \
+        start-server stop-server test-mc full-server-test
 
 PEERS ?= 127.0.0.1:9001,127.0.0.1:9002,127.0.0.1:9003,127.0.0.1:9004
 K ?= 2
@@ -7,11 +8,18 @@ OBJECT_ID ?= test123
 FILE_SIZE ?= 104857600
 DISK_BASE ?= /tmp/disk
 
+# Server-mode defaults
+NUM_SERVERS ?= 1
+SERVER_K ?= 1
+SERVER_M ?= 1
+SERVER_S3_PORT ?= 8000
+
 all: build
 
 build:
 	cargo build --release
 
+# ---------- storage mode (TCP-only, no HTTP) ----------
 start-nodes:
 	@echo "Starting 4 storage nodes..."
 	@> /tmp/rust-minio-poc-nodes.pid
@@ -31,7 +39,7 @@ start-nodes:
 
 stop-nodes:
 	@if [ -f /tmp/rust-minio-poc-nodes.pid ]; then \
-		echo "Stopping storage nodes..."; \
+		echo "Stopping nodes..."; \
 		kill $$(cat /tmp/rust-minio-poc-nodes.pid) 2>/dev/null || true; \
 		rm -f /tmp/rust-minio-poc-nodes.pid; \
 		echo "Nodes stopped."; \
@@ -55,22 +63,118 @@ full-test: start-nodes
 	@echo "Test finished, stopping nodes..."
 	$(MAKE) stop-nodes
 
+# ---------- server mode (TCP + S3 HTTP) ----------
+# Start NUM_SERVERS server nodes with S3 HTTP endpoints.
+# Default: 1 node (K=1, M=1) for simple mc testing.
+# For 4 nodes: make start-server NUM_SERVERS=4 SERVER_K=2 SERVER_M=1
+start-server: build
+	@echo "Starting $(NUM_SERVERS) server node(s) (K=$(SERVER_K), M=$(SERVER_M))..."
+	@> /tmp/rust-minio-poc-server.pid
+	@for i in $$(seq 1 $(NUM_SERVERS)); do \
+		DISK=$(DISK_BASE)$$i; \
+		mkdir -p $$DISK; \
+		PEER_LIST=; \
+		for j in $$(seq 1 $(NUM_SERVERS)); do \
+			if [ -z "$$PEER_LIST" ]; then \
+				PEER_LIST="127.0.0.1:900$$j"; \
+			else \
+				PEER_LIST="$$PEER_LIST,127.0.0.1:900$$j"; \
+			fi; \
+		done; \
+		S3_PORT=$$(( $(SERVER_S3_PORT) + $$i - 1 )); \
+		nohup cargo run --release -- \
+			--mode server \
+			--node-id node$$i \
+			--port 900$$i \
+			--s3-port $$S3_PORT \
+			--disks $$DISK \
+			--peers $$PEER_LIST \
+			--k $(SERVER_K) \
+			--m $(SERVER_M) \
+			> /tmp/rust-minio-poc-server$$i.log 2>&1 & \
+		echo $$! >> /tmp/rust-minio-poc-server.pid; \
+		echo "  server$$i: internal=900$$i, S3=$$S3_PORT (disk=$$DISK, pid=$$(tail -1 /tmp/rust-minio-poc-server.pid))"; \
+	done
+	@sleep 2
+	@echo "Server node(s) started. Logs in /tmp/rust-minio-poc-server*.log"
+	@echo ""
+	@echo "Configure mc:"
+	@echo "  mc alias set myminio http://localhost:$(SERVER_S3_PORT) minioadmin minioadmin"
+	@echo "  mc mb myminio/test-bucket"
+	@echo "  mc put <file> myminio/test-bucket/"
+
+stop-server:
+	@if [ -f /tmp/rust-minio-poc-server.pid ]; then \
+		echo "Stopping server nodes..."; \
+		kill $$(cat /tmp/rust-minio-poc-server.pid) 2>/dev/null || true; \
+		rm -f /tmp/rust-minio-poc-server.pid; \
+		echo "Server nodes stopped."; \
+	else \
+		echo "No server PID file found."; \
+	fi
+
+# Quick mc test: start 1 server, run mc put, stop
+test-mc: start-server
+	@echo "--- mc put test ---"
+	@echo "Create temp file..." && \
+	dd if=/dev/urandom of=/tmp/test-mc-upload.bin bs=1024 count=64 2>/dev/null && \
+	echo "Configure mc alias..." && \
+	mc alias set myminio http://localhost:$(SERVER_S3_PORT) minioadmin minioadmin 2>&1 && \
+	echo "Create bucket..." && \
+	mc mb myminio/test-bucket 2>&1 || true && \
+	echo "Upload file..." && \
+	mc put /tmp/test-mc-upload.bin myminio/test-bucket/ 2>&1 && \
+	echo "List bucket..." && \
+	mc ls myminio/test-bucket/ 2>&1 && \
+	echo "Stat object..." && \
+	mc stat myminio/test-bucket/test-mc-upload.bin 2>&1 && \
+	echo "--- mc test PASSED ---" && \
+	rm -f /tmp/test-mc-upload.bin
+	$(MAKE) stop-server
+
+full-server-test: start-server
+	@sleep 1
+	@echo "--- full server test ---"
+	dd if=/dev/urandom of=/tmp/test-server-upload.bin bs=1024 count=64 2>/dev/null
+	mc alias set myminio http://localhost:$(SERVER_S3_PORT) minioadmin minioadmin 2>&1
+	mc mb myminio/test-bucket 2>&1 || true
+	mc put /tmp/test-server-upload.bin myminio/test-bucket/ 2>&1
+	mc ls myminio/test-bucket/ 2>&1
+	mc stat myminio/test-bucket/test-server-upload.bin 2>&1
+	rm -f /tmp/test-server-upload.bin
+	@echo "--- full server test done ---"
+	$(MAKE) stop-server
+
 clean:
 	cargo clean
-	rm -rf /tmp/rust-minio-poc-node*.log /tmp/rust-minio-poc-nodes.pid /tmp/disk*
+	rm -rf /tmp/rust-minio-poc-node*.log /tmp/rust-minio-poc-nodes.pid \
+	       /tmp/rust-minio-poc-server*.log /tmp/rust-minio-poc-server.pid \
+	       /tmp/disk* /tmp/test-mc-upload.bin /tmp/test-server-upload.bin
 
 help:
 	@echo "Usage:"
-	@echo "  make build          - Build release binary"
-	@echo "  make start-nodes    - Start 4 storage nodes in background"
-	@echo "  make stop-nodes     - Stop all storage nodes"
-	@echo "  make test-upload    - Run coordinator upload (nodes must be running)"
-	@echo "  make full-test      - Start nodes, upload, stop nodes"
-	@echo "  make clean          - Remove build artifacts and temp data"
+	@echo "  make build            - Build release binary"
 	@echo ""
-	@echo "Customizable variables (e.g., make test-upload FILE_SIZE=1048576):"
+	@echo "  Storage mode (TCP-only):"
+	@echo "  make start-nodes      - Start 4 storage nodes in background"
+	@echo "  make stop-nodes       - Stop all nodes"
+	@echo "  make test-upload      - Run coordinator upload (nodes must be running)"
+	@echo "  make full-test        - Start nodes, upload, stop nodes"
+	@echo ""
+	@echo "  Server mode (TCP + S3 HTTP, for mc testing):"
+	@echo "  make start-server     - Start 1 server node (S3 on port 8000)"
+	@echo "  make stop-server      - Stop server nodes"
+	@echo "  make test-mc          - Start server, run mc put/ls/stat, stop"
+	@echo "  make full-server-test - Start server, full mc workflow, stop"
+	@echo ""
+	@echo "  make clean            - Remove build artifacts and temp data"
+	@echo ""
+	@echo "Customizable variables:"
 	@echo "  PEERS=$(PEERS)"
-	@echo "  K=$(K)"
-	@echo "  M=$(M)"
+	@echo "  K=$(K)  M=$(M)"
+	@echo "  NUM_SERVERS=$(NUM_SERVERS)   (for server mode)"
+	@echo "  SERVER_K=$(SERVER_K)         (K for server mode)"
+	@echo "  SERVER_M=$(SERVER_M)         (M for server mode)"
+	@echo "  SERVER_S3_PORT=$(SERVER_S3_PORT) (first S3 HTTP port)"
 	@echo "  OBJECT_ID=$(OBJECT_ID)"
 	@echo "  FILE_SIZE=$(FILE_SIZE)"

@@ -49,7 +49,12 @@ pub struct QuorumResult {
     pub total_count: usize,
 }
 
-/// 通过预先建立的节点连接发送分片
+/// 通过预先建立的节点连接发送分片。
+///
+/// Shards are distributed across senders. When there are more shards than
+/// senders (e.g., K+M=6 but only 3 nodes), shards wrap around using
+/// `senders[i % senders.len()]`. Each shard keeps its original index so
+/// storage nodes write the correct `part_N` file.
 pub async fn dispatch_with_quorum(
     object_id: String,
     shards: Vec<Bytes>,
@@ -57,12 +62,14 @@ pub async fn dispatch_with_quorum(
     min_success: usize,
 ) -> anyhow::Result<QuorumResult> {
     let total = shards.len();
-    assert_eq!(total, senders.len());
+    let num_senders = senders.len();
+    // Require at least one sender; don't require exact match — allow wrap-around
+    assert!(!senders.is_empty(), "至少需要一个发送者");
 
     let mut futures = Vec::new();
 
     for (i, shard) in shards.into_iter().enumerate() {
-        let tx = senders[i].clone();
+        let tx = senders[i % num_senders].clone();
         let obj = object_id.clone();
         let (reply_tx, reply_rx) = oneshot::channel();
 

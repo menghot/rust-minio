@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 pub struct ClusterTopology {
     nodes: Vec<String>,
 }
@@ -9,21 +7,34 @@ impl ClusterTopology {
         Self { nodes }
     }
 
+    /// Select `n` node addresses deterministically from the cluster.
+    ///
+    /// When `n <= nodes.len()`, returns unique nodes (no duplicates) using
+    /// a deterministic hash of `object_id` as the starting point.
+    ///
+    /// When `n > nodes.len()`, wraps around to produce `n` entries, reusing
+    /// nodes. This allows testing with K+M > cluster size (e.g., 1-node
+    /// cluster with K=2, M=1).
     pub fn select_nodes(&self, object_id: &str, n: usize) -> anyhow::Result<Vec<String>> {
-        if n > self.nodes.len() {
-            anyhow::bail!("所需节点数 {} 超过总节点数 {}", n, self.nodes.len());
-        }
+        use std::collections::HashSet;
 
         let seed = hash(object_id) as usize;
         let mut selected = Vec::with_capacity(n);
         let mut used_indices = HashSet::new();
         let mut cursor = seed % self.nodes.len();
 
-        while selected.len() < n {
+        // First pass: pick unique nodes
+        while selected.len() < n && used_indices.len() < self.nodes.len() {
             if !used_indices.contains(&cursor) {
                 selected.push(self.nodes[cursor].clone());
                 used_indices.insert(cursor);
             }
+            cursor = (cursor + 1) % self.nodes.len();
+        }
+
+        // Second pass: if we still need more, wrap around (duplicates allowed)
+        while selected.len() < n {
+            selected.push(self.nodes[cursor].clone());
             cursor = (cursor + 1) % self.nodes.len();
         }
 

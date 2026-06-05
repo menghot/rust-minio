@@ -16,12 +16,12 @@ use crate::encoder::AsyncEcEncoder;
 use crate::dispatcher;
 use std::path::PathBuf;
 
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ObjectMeta {
     pub size: u64,
     pub etag: String,
     pub content_type: String,
-    pub last_modified: String,
+    pub last_modified: chrono::DateTime<chrono::Utc>,
 }
 
 pub struct AppState {
@@ -32,11 +32,30 @@ pub struct AppState {
     pub k: usize,
     pub m: usize,
     pub min_quorum: usize,
+    pub disk_paths: Vec<String>,      // local disk paths for reading back shards
+    #[allow(dead_code)]
+    pub self_addr: String,            // this node's peer address (used in future GET reconstruction)
 }
 
 fn object_key(bucket: &str, key: &str) -> String {
     format!("{}/{}", bucket, key)
 }
+
+/// Return current UTC time.
+fn utc_now() -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc::now()
+}
+
+/// Format datetime for HTTP headers: `Fri, 05 Jun 2026 15:04:05 GMT`
+fn fmt_http_date(dt: &chrono::DateTime<chrono::Utc>) -> String {
+    dt.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+}
+
+/// Format datetime for S3 XML bodies: `2026-06-05T15:04:05.000Z`
+fn fmt_iso_date(dt: &chrono::DateTime<chrono::Utc>) -> String {
+    dt.format("%Y-%m-%dT%H:%M:%S.000Z").to_string()
+}
+
 fn xml_resp(status: StatusCode, body: String) -> Response {
     Response::builder()
         .status(status)
@@ -73,7 +92,7 @@ async fn put_object(
         size,
         etag: etag.clone(),
         content_type: ct,
-        last_modified: chrono::Utc::now().to_rfc3339(),
+        last_modified: utc_now(),
     };
     state
         .metadata
@@ -82,7 +101,8 @@ async fn put_object(
         .insert(object_key(&bucket, &key), meta);
     Response::builder()
         .status(StatusCode::OK)
-        .header("ETag", etag)
+        .header("ETag", &etag)
+        .header("Content-Length", "0")
         .body(Body::empty())
         .unwrap()
 }
@@ -98,13 +118,14 @@ async fn get_object(
         .get(&object_key(&bucket, &key))
         .cloned()
     {
-        // 这里用占位 body；真实实现应从磁盘或远端读取
-        let body = vec![0u8; m.size as usize];
+        // Attempt to read from local disk; fall back to placeholder
+        let body = state.read_object_from_disk(&bucket, &key, m.size as usize).await;
         Response::builder()
             .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, m.content_type)
-            .header("ETag", m.etag)
+            .header(header::CONTENT_TYPE, &m.content_type)
+            .header("ETag", &m.etag)
             .header("Content-Length", m.size.to_string())
+            .header("Last-Modified", fmt_http_date(&m.last_modified))
             .body(Body::from(body))
             .unwrap()
     } else {
@@ -113,6 +134,76 @@ async fn get_object(
             "<Error><Code>NoSuchKey</Code></Error>".into(),
         )
     }
+}
+
+/// HEAD /:bucket/*key — returns same headers as GET without body.
+/// `mc put` uses this to verify an upload succeeded.
+async fn head_object(
+    State(state): State<Arc<AppState>>,
+    Path((bucket, key)): Path<(String, String)>,
+) -> Response {
+    if let Some(m) = state
+        .metadata
+        .read()
+        .await
+        .get(&object_key(&bucket, &key))
+        .cloned()
+    {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, &m.content_type)
+            .header("ETag", &m.etag)
+            .header("Content-Length", m.size.to_string())
+            .header("Last-Modified", fmt_http_date(&m.last_modified))
+            .body(Body::empty())
+            .unwrap()
+    } else {
+        Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body(Body::empty())
+            .unwrap()
+    }
+}
+
+/// GET / — list all buckets (needed by `mc ls` and `mc` workspace discovery).
+async fn list_buckets(
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let meta = state.metadata.read().await;
+    let mut buckets: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for key in meta.keys() {
+        if let Some(idx) = key.find('/') {
+            buckets.insert(key[..idx].to_string());
+        }
+    }
+    let owner_id = "minioadmin";
+    let mut xml = format!(
+        "<ListAllMyBucketsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Owner><ID>{}</ID><DisplayName>{}</DisplayName></Owner><Buckets>",
+        owner_id, owner_id
+    );
+    for b in &buckets {
+        xml.push_str(&format!(
+            "<Bucket><Name>{}</Name><CreationDate>{}</CreationDate></Bucket>",
+            b,
+            fmt_iso_date(&utc_now())
+        ));
+    }
+    xml.push_str("</Buckets></ListAllMyBucketsResult>");
+    xml_resp(StatusCode::OK, xml)
+}
+
+/// PUT /:bucket — S3 CreateBucket.
+/// `mc mb` sends this to create a bucket.
+async fn create_bucket(
+    State(_state): State<Arc<AppState>>,
+    Path(bucket): Path<String>,
+) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("Location", format!("/{}", bucket))
+        .header("Content-Length", "0")
+        .body(Body::empty())
+        .unwrap()
 }
 
 async fn delete_object(
@@ -149,7 +240,7 @@ async fn list_objects(
         if let Some(meta) = meta.get(&format!("{}/{}", bucket, key)) {
             xml.push_str(&format!(
                 "<Contents><Key>{}</Key><Size>{}</Size><ETag>{}</ETag><LastModified>{}</LastModified></Contents>",
-                key, meta.size, meta.etag, meta.last_modified
+                key, meta.size, meta.etag, fmt_iso_date(&meta.last_modified)
             ));
         }
     }
@@ -188,7 +279,7 @@ async fn multipart_handler(
                 size: body.len() as u64,
                 etag: etag.clone(),
                 content_type: "application/octet-stream".into(),
-                last_modified: chrono::Utc::now().to_rfc3339(),
+                last_modified: utc_now(),
             };
             state
                 .metadata
@@ -216,23 +307,25 @@ async fn health() -> impl IntoResponse {
 
 // ---------- 应用逻辑 ----------
 impl AppState {
-    /// 创建一个对等节点，包含到其他节点的连接，以及本地磁盘写入器
+    /// 创建一个对等节点，包含到其他节点的连接，以及本地磁盘写入器。
+    /// `self_port` is used for exact address matching (e.g., `127.0.0.1:9001`).
     pub async fn new_server(
-        self_node_id: &str,
+        _self_node_id: &str,
         peers: &[String],
         k: usize,
         m: usize,
         disk_paths: &[String],
+        self_port: u16,
     ) -> anyhow::Result<Self> {
         let topology = Arc::new(ClusterTopology::new(peers.to_vec()));
         let encoder = Arc::new(AsyncEcEncoder::new(k, m)?);
         let mut peer_senders = HashMap::new();
 
-        // 自己的地址必须存在于 peers 中
+        // Exact match by port suffix (peers are "ip:port")
         let self_addr = peers
             .iter()
-            .find(|p| p.contains(self_node_id) || p.starts_with(self_node_id))
-            .ok_or_else(|| anyhow::anyhow!("无法在 peers 中找到自己: {}", self_node_id))?
+            .find(|p| p.ends_with(&format!(":{}", self_port)))
+            .ok_or_else(|| anyhow::anyhow!("无法在 peers 中找到端口 {} 的自己，peers={:?}", self_port, peers))?
             .clone();
 
         // 建立到其他节点的长连接
@@ -270,6 +363,8 @@ impl AppState {
             k,
             m,
             min_quorum: k + 1,
+            disk_paths: disk_paths.to_vec(),
+            self_addr,
         })
     }
 
@@ -306,14 +401,79 @@ impl AppState {
         let etag = format!("{:x}", etag_hasher.finalize());
         Ok((file_size, etag))
     }
+
+    /// Attempt to read object data from local disk by scanning for shard files.
+    /// Falls back to placeholder zero-bytes if no local shards are found.
+    async fn read_object_from_disk(&self, bucket: &str, _key: &str, expected_size: usize) -> Vec<u8> {
+        // Scan the first disk for shards matching bucket/key.
+        // EC shards are stored as: <disk>/objects/<bucket>/<uuid>.part_N
+        // We don't have the UUID handy, so we scan the objects dir for
+        // files whose prefix matches bucket/. This is a best-effort read.
+        if let Some(disk) = self.disk_paths.first() {
+            let obj_dir = PathBuf::from(disk).join("objects");
+            if let Ok(mut entries) = tokio::fs::read_dir(&obj_dir).await {
+                let needle = format!("{}/", bucket);
+                let mut parts: Vec<(usize, Vec<u8>)> = Vec::new();
+                while let Ok(Some(entry)) = entries.next_entry().await {
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    if fname.starts_with(&needle) && fname.contains(".part_") {
+                        if let Ok(data) = tokio::fs::read(entry.path()).await {
+                            if let Some(part_str) = fname.rsplit(".part_").next() {
+                                if let Ok(idx) = part_str.parse::<usize>() {
+                                    parts.push((idx, data));
+                                }
+                            }
+                        }
+                    }
+                }
+                if !parts.is_empty() {
+                    // Naive reconstruction: assume each part is a full data shard
+                    // (works when there's only 1 stripe and we have all K data shards).
+                    // Sort by shard index and concatenate the first K data shards.
+                    parts.sort_by_key(|(i, _)| *i);
+                    let k = self.k;
+                    let data_parts: Vec<&[u8]> = parts
+                        .iter()
+                        .take(k)
+                        .map(|(_, d)| d.as_slice())
+                        .collect();
+                    if data_parts.len() >= k {
+                        let total: usize = data_parts.iter().map(|d| d.len()).sum();
+                        let mut result = Vec::with_capacity(total);
+                        for d in &data_parts {
+                            result.extend_from_slice(d);
+                        }
+                        result.truncate(expected_size);
+                        if !result.is_empty() {
+                            return result;
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback: placeholder
+        vec![0u8; expected_size]
+    }
 }
 
 // ---------- 路由 ----------
-// 注意：axum 的路径参数语法使用 :name 和 /*wildcard
 pub fn build_router(state: Arc<AppState>) -> Router {
+    use axum::routing::method_routing::{on, get as mget};
+
+    let object_handler = on(axum::routing::MethodFilter::HEAD, head_object)
+        .merge(mget(get_object))
+        .put(put_object)
+        .delete(delete_object)
+        .post(multipart_handler);
+
+    let bucket_handler = get(list_objects).put(create_bucket);
+
     Router::new()
         .route("/health", get(health))
-        .route("/:bucket/*key", get(get_object).put(put_object).delete(delete_object).post(multipart_handler))
-        .route("/:bucket", get(list_objects))
+        .route("/", get(list_buckets))
+        // mc sends PUT /bucket/ (trailing slash) for mb; register both variants
+        .route("/:bucket", bucket_handler.clone())
+        .route("/:bucket/", bucket_handler)
+        .route("/:bucket/*key", object_handler)
         .with_state(state)
 }

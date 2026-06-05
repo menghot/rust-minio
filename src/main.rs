@@ -75,13 +75,15 @@ async fn main() -> anyhow::Result<()> {
             println!("启动对等节点 {}: S3端口={}, 内部端口={}, 磁盘={:?}", node_id, s3_port, peer_port, disks);
 
             // 1. 初始化存储子系统与到其他节点的连接
-            let state = s3_api::AppState::new_server(&node_id, &peers, k, m, &disks).await?;
+            let state = s3_api::AppState::new_server(&node_id, &peers, k, m, &disks, peer_port).await?;
 
             // 2. 启动内部分片接收监听 (类似原 storage 节点)
             let storage_disks = disks.clone();
             let storage_node_id = node_id.clone();
             tokio::spawn(async move {
-                node::run_storage_node(&storage_node_id, peer_port, &storage_disks).await.unwrap();
+                if let Err(e) = node::run_storage_node(&storage_node_id, peer_port, &storage_disks).await {
+                    eprintln!("存储节点监听失败 (端口可能被占用): {}", e);
+                }
             });
 
             // 3. 启动 S3 HTTP 服务
