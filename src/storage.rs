@@ -7,7 +7,6 @@
 //! - In-memory mock for unit tests
 
 use std::path::Path;
-use bytes::Bytes;
 
 /// Abstract local disk I/O for shard storage.
 #[async_trait::async_trait]

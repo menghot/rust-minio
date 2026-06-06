@@ -26,6 +26,9 @@ impl ClusterTopology {
             node_id: format!("node{}", i + 1),
             disks: vec![format!("/tmp/disk{}", i + 1)],
         }).collect();
+        // Print node_id
+
+
         Self { nodes, test_mode: std::env::var("TEST_MODE").is_ok() }
     }
 
@@ -82,6 +85,8 @@ impl ClusterTopology {
         // If still need more (test mode wrap-around), fill from start
         while addrs.len() < n {
             let node = &self.nodes[addrs.len() % unique];
+            println!("NodeId: {}", node.node_id);
+
             addrs.push(node.addr.clone());
             disks.push(node.disks.first().cloned().unwrap_or_default());
         }

@@ -26,7 +26,7 @@ pub struct ShardFrame {
 }
 
 impl ShardFrame {
-    /// Serialize the header to bytes, prefixed with a u32 length.
+    /// Serialize the header to bytes, prefixed with an u32 length.
     pub fn to_wire_bytes(&self) -> Vec<u8> {
         let body = bincode::serialize(self).expect("ShardFrame 序列化失败");
         let len = body.len() as u32;

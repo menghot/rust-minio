@@ -27,9 +27,8 @@ start-nodes:
 		DISK=$(DISK_BASE)$$i; \
 		mkdir -p $$DISK; \
 		nohup cargo run --release -- \
-			--mode storage \
 			--node-id node$$i \
-			--port 900$$i \
+			--rpc-port 900$$i \
 			--disks $$DISK \
 			> /tmp/rust-minio-poc-node$$i.log 2>&1 & \
 		echo $$! >> /tmp/rust-minio-poc-nodes.pid; \
@@ -49,7 +48,6 @@ stop-nodes:
 
 test-upload: build
 	cargo run --release -- \
-		--mode coordinator \
 		--peers $(PEERS) \
 		--k $(K) \
 		--m $(M) \
@@ -81,16 +79,10 @@ start-server: build
 			fi; \
 		done; \
 		DISK_LIST="$(DISK_BASE)$$i"; \
-		for j in $$(seq 1 $(NUM_SERVERS)); do \
-			if [ $$j -ne $$i ]; then \
-				DISK_LIST="$$DISK_LIST,$(DISK_BASE)$$j"; \
-			fi; \
-		done; \
 		S3_PORT=$$(( $(SERVER_S3_PORT) + $$i - 1 )); \
 		nohup cargo run --release -- \
-			--mode server \
 			--node-id node$$i \
-			--port 900$$i \
+			--rpc-port 900$$i \
 			--s3-port $$S3_PORT \
 			--disks $$DISK_LIST \
 			--peers $$PEER_LIST \
