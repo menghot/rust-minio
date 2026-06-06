@@ -6,6 +6,11 @@ pub struct ShardRequest {
     pub object_id: String,
     pub shard_index: usize,
     pub data: Bytes,
+    /// Optional XL metadata (serialized JSON).  When present, the storage
+    /// node writes `xl.meta` alongside the shard data.  This should be set
+    /// for every stripe so that nodes that receive a shard for the first
+    /// time can initialize the object directory.
+    pub xl_meta_json: Option<Vec<u8>>,
     pub reply: oneshot::Sender<anyhow::Result<()>>,
 }
 
@@ -26,14 +31,23 @@ pub async fn spawn_node_sender(addr: String) -> anyhow::Result<mpsc::Sender<Shar
 
     tokio::spawn(async move {
         while let Some(req) = rx.recv().await {
+            let meta_len = req.xl_meta_json.as_ref().map(|m| m.len()).unwrap_or(0) as u32;
+
             let header = ShardFrame {
                 object_id: req.object_id,
                 shard_index: req.shard_index,
                 is_parity: false,
+                meta_len,
             };
-            let header_bytes = bincode::serialize(&header).unwrap();
-            let mut frame = bytes::BytesMut::with_capacity(header_bytes.len() + req.data.len());
-            frame.extend_from_slice(&header_bytes);
+            let header_wire = header.to_wire_bytes();
+
+            let mut frame = bytes::BytesMut::with_capacity(
+                header_wire.len() + meta_len as usize + req.data.len(),
+            );
+            frame.extend_from_slice(&header_wire);
+            if let Some(ref meta) = req.xl_meta_json {
+                frame.extend_from_slice(meta);
+            }
             frame.extend_from_slice(&req.data);
 
             let res = framed.send(frame.freeze()).await;
@@ -60,10 +74,10 @@ pub async fn dispatch_with_quorum(
     shards: Vec<Bytes>,
     senders: &[mpsc::Sender<ShardRequest>],
     min_success: usize,
+    xl_meta_json: Option<Vec<u8>>,
 ) -> anyhow::Result<QuorumResult> {
     let total = shards.len();
     let num_senders = senders.len();
-    // Require at least one sender; don't require exact match — allow wrap-around
     assert!(!senders.is_empty(), "至少需要一个发送者");
 
     let mut futures = Vec::new();
@@ -77,6 +91,7 @@ pub async fn dispatch_with_quorum(
             object_id: obj,
             shard_index: i,
             data: shard,
+            xl_meta_json: xl_meta_json.clone(),
             reply: reply_tx,
         };
         tx.send(req).await?;

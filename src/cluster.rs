@@ -7,15 +7,29 @@ impl ClusterTopology {
         Self { nodes }
     }
 
-    /// Select `n` node addresses deterministically from the cluster.
+    /// Select `n` **unique** node addresses deterministically from the cluster.
     ///
-    /// When `n <= nodes.len()`, returns unique nodes (no duplicates) using
-    /// a deterministic hash of `object_id` as the starting point.
+    /// Uses a deterministic hash of `object_id` as the starting point and
+    /// walks the ring, picking unique nodes until `n` are selected.
     ///
-    /// When `n > nodes.len()`, wraps around to produce `n` entries, reusing
-    /// nodes. This allows testing with K+M > cluster size (e.g., 1-node
-    /// cluster with K=2, M=1).
+    /// # Errors
+    ///
+    /// Returns an error when `n > nodes.len()` — this is a hard requirement
+    /// of the failure-domain isolation principle: every shard of an object
+    /// MUST reside on a different physical node.  Silently wrapping around
+    /// would place multiple shards on the same machine and defeat the
+    /// purpose of erasure coding.
     pub fn select_nodes(&self, object_id: &str, n: usize) -> anyhow::Result<Vec<String>> {
+        if n > self.nodes.len() {
+            anyhow::bail!(
+                "无法为对象 {} 选择 {} 个唯一节点（集群仅有 {} 个节点）。\
+                 请增加节点数或将 K+M 调整至 <= 节点数。",
+                object_id,
+                n,
+                self.nodes.len()
+            );
+        }
+
         use std::collections::HashSet;
 
         let seed = hash(object_id) as usize;
@@ -23,18 +37,11 @@ impl ClusterTopology {
         let mut used_indices = HashSet::new();
         let mut cursor = seed % self.nodes.len();
 
-        // First pass: pick unique nodes
-        while selected.len() < n && used_indices.len() < self.nodes.len() {
+        while selected.len() < n {
             if !used_indices.contains(&cursor) {
                 selected.push(self.nodes[cursor].clone());
                 used_indices.insert(cursor);
             }
-            cursor = (cursor + 1) % self.nodes.len();
-        }
-
-        // Second pass: if we still need more, wrap around (duplicates allowed)
-        while selected.len() < n {
-            selected.push(self.nodes[cursor].clone());
             cursor = (cursor + 1) % self.nodes.len();
         }
 

@@ -9,6 +9,7 @@ mod encoder;
 mod cluster;
 mod dispatcher;
 mod s3_api;
+mod xl_meta;
 
 #[derive(Parser, Debug)]
 #[command(author, version, about)]
@@ -74,10 +75,7 @@ async fn main() -> anyhow::Result<()> {
 
             println!("启动对等节点 {}: S3端口={}, 内部端口={}, 磁盘={:?}", node_id, s3_port, peer_port, disks);
 
-            // 1. 初始化存储子系统与到其他节点的连接
-            let state = s3_api::AppState::new_server(&node_id, &peers, k, m, &disks, peer_port).await?;
-
-            // 2. 启动内部分片接收监听 (类似原 storage 节点)
+            // 1. 先启动内部分片接收监听 — 这样其他节点尝试连接时端口已就绪
             let storage_disks = disks.clone();
             let storage_node_id = node_id.clone();
             tokio::spawn(async move {
@@ -85,6 +83,10 @@ async fn main() -> anyhow::Result<()> {
                     eprintln!("存储节点监听失败 (端口可能被占用): {}", e);
                 }
             });
+
+            // 2. 再连接到其他节点（带重试，因为对等节点可能尚未启动监听）
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let state = s3_api::AppState::new_server(&node_id, &peers, k, m, &disks, peer_port).await?;
 
             // 3. 启动 S3 HTTP 服务
             let app = s3_api::build_router(Arc::new(state));
@@ -148,6 +150,7 @@ mod coordinator {
                         shards,
                         &senders,
                         min_quorum,
+                        None, // coordinator mode doesn't send XL metadata
                     ).await {
                         Ok(res) => println!("Stripe {} 上传成功: {}/{}", stripe_idx, res.success_count, res.total_count),
                         Err(e) => eprintln!("Stripe {} 上传失败: {}", stripe_idx, e),

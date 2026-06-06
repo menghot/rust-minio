@@ -1,67 +1,35 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+这是基于 Rust 的高性能、类 MinIO 对象存储系统 的详细设计
+Rust 高性能对象存储系统设计方案 (类 MinIO)
 
-## Build & Run
+1. 核心设计原则去中心化 (Decentralized)：
 
-```bash
-# Build release binary
-cargo build --release
+不依赖中心化元数据索引数据库，通过对象名哈希（Deterministic Hashing）计算存储位置，消除性能瓶颈。
+自包含性 (Self-Contained)：元数据（xl.meta）与分片数据共存。即使索引损坏，也可通过扫描磁盘重建集群状态。
+零拷贝 (Zero-Copy)：利用 Bytes 引用计数和 io_uring 技术，确保数据在网卡、内存与磁盘间传输时减少 CPU 拷贝。
+故障域隔离 (Failure Domain Awareness)：强制将同一对象的不同分片分配在不同物理节点，确保“整机掉线”级的高可用性。
 
-# Start 4 storage nodes in background (ports 9001-9004, disks at /tmp/disk1-4)
-make start-nodes
+2. 系统架构要点Protocol 层，提供完全兼容 S3 的 RESTful API 以及 MinIO Admin API。
 
-# Run coordinator to upload a test object
-make test-upload
+Object 层 (大脑)：处理纠删码（EC）逻辑、流水线调度、多池（Multi-Pool）路由及写入法定人数（Quorum）判定。
+Storage 层 (基石)：抽象 StorageApi，通过 tokio-uring 提供本地磁盘 IO，或通过自定义 RPC 提供远程节点访问。
+数据布局：采用 XL 存储格式。对象被切分为 \(K\) 数据分片 + \(M\) 校验分片。
 
-# Full end-to-end: start nodes → upload → stop nodes
-make full-test
+3. 核心技术特色多池化扩容 (Server Pools)：扩容时以独立“池”为单位加入集群。新旧池哈希空间隔离，扩容无需数据迁移。
 
-# Stop nodes and clean temp data
-make stop-nodes
-make clean
-```
+排他性节点分配算法：基于 hash(obj_name) 定位起始磁盘。自动跳过已选中机器的其余磁盘，确保一个对象的 \(K+M\) 个分片分布在 \(K+M\) 台不同的物理机上。
+流水线化 IO (Pipelining)：将“网络接收、EC 编码、磁盘分发”拆分为异步流水线，使硬件（CPU、网卡、磁盘）始终处于满载状态。
 
-Customize with env vars: `PEERS`, `K`, `M`, `OBJECT_ID`, `FILE_SIZE`, `DISK_BASE` (see `Makefile` lines 3-8).
+4. 性能与高可用亮点异步 EC 计算 (Rayon + SIMD)：将计算密集型任务卸载至 Rayon 线程池，避免阻塞 Tokio 异步运行时。
 
-Run directly with `cargo run --release -- --mode <mode> ...` (see `src/main.rs` Args struct for all flags).
+调用 Intel ISA-L (AVX-512/AVX2) 指令集加速纠删码运算，性能提升 10 倍以上。
+Quorum 写入控制器：掩盖长尾延迟：在 \(K+M\) 个分片写入中，只要最快的 \(K+1\) 个节点返回成功，即向客户端响应 200 OK。
+极端 IO 优化：在 Linux 环境下支持 O_DIRECT 模式，绕过内核 Page Cache。使用 裸 TCP + Bincode + LengthDelimitedCodec 实现极简内部通信协议，性能优于 gRPC。
 
-## Architecture
-
-This is a distributed object storage proof-of-concept inspired by MinIO. It splits objects into erasure-coded shards and distributes them across storage nodes. Three operating modes:
-
-- **`storage`** — A dumb storage node that listens on TCP, receives framed shard data, and writes shards to local disk.
-- **`coordinator`** — A one-shot upload client: generates synthetic data, encodes it into shards (K data + M parity), and dispatches them to storage nodes with quorum.
-- **`server`** — Combines storage + S3-compatible HTTP API in one process. Each server node runs both a TCP shard receiver (internal) and an HTTP S3 endpoint (external on `--s3-port`). Servers connect to each other for shard distribution.
-
-### Data flow (coordinator mode)
-
-```
-generate data → AsyncEcEncoder (Reed-Solomon, rayon thread pool) → dispatcher (quorum fan-out over persistent TCP)
-```
-
-### Data flow (server / S3 PUT)
-
-```
-HTTP PUT → S3 API handler → EC encode → cluster.select_nodes() → dispatch shards to peer nodes (including local disk write)
-```
-
-### Key modules
-
-| File | Role |
-|---|---|
-| `main.rs` | CLI entry point, mode dispatch, inline `coordinator` module |
-| `protocol.rs` | `ShardFrame` wire struct — bincode-serialized header prepended to each shard |
-| `node.rs` | Storage node TCP server — receives length-delimited frames, writes to `$DISK/objects/<obj>.part_<idx>` |
-| `encoder.rs` | `AsyncEcEncoder` — wraps `reed-solomon-erasure` encode calls, offloaded to rayon via `oneshot` channel so it doesn't block the tokio runtime |
-| `dispatcher.rs` | `spawn_node_sender` opens persistent TCP connections; `dispatch_with_quorum` fans out shards and returns once K+1 successes (or errors exceed tolerance) |
-| `cluster.rs` | `ClusterTopology` — deterministic node selection: hashes object ID, then picks N consecutive nodes in ring order |
-| `s3_api.rs` | Axum HTTP server with `PUT/GET/DELETE/POST /:bucket/*key` and `GET /:bucket` for list. Supports multipart upload initiation, part upload, and completion. Stores metadata in-memory (`RwLock<HashMap>`). |
-
-### Design conventions
-
-- **Encoding pipeline**: The encoder pads stripe data to K-aligned, splits into K equal shards, appends M empty parity shards, then calls `encoder.encode()` in-place. All encoding runs on rayon's thread pool — the async wrapper sends the result back via a `oneshot` channel.
-- **Quorum**: Writes succeed once `K+1` nodes acknowledge (any K data shards can reconstruct the full stripe). This tolerates up to `M-1` node failures.
-- **Framing**: TCP messages use `LengthDelimitedCodec` with a 256 MiB max frame. Each frame = `[ShardFrame header bytes][shard payload bytes]`.
-- **Node selection**: Object ID → hash → pick N nodes deterministically (ring-walk from the hash mod node-count). This ensures consistent placement without a central metadata store.
-- **S3 compatibility**: The API is partial — `GET /:bucket` with `?prefix=` returns S3-format XML. Multipart uploads return valid XML but store data in-memory (no actual multipart assembly to disk yet).
+5. 开发过程回顾
+阶段一：协议接入 —— Axum 搭建 S3 基础框架。
+阶段二：计算加速 —— 封装 AsyncEcEncoder，实现基于 Rayon 的异步纠删码计算。
+阶段三：分布式架构 —— 实现排他性分配算法与多池路由逻辑。
+阶段四：性能突击 —— 引入 tokio-util 编解码器与 FuturesUnordered 驱动的 Quorum 控制器。
+阶段五：云原生适配 —— 参数化配置支持 K8S 动态部署，支持从单机到 11 节点（8+3）的灵活测试。

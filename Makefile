@@ -8,8 +8,9 @@ OBJECT_ID ?= test123
 FILE_SIZE ?= 104857600
 DISK_BASE ?= /tmp/disk
 
-# Server-mode defaults
-NUM_SERVERS ?= 1
+# Server-mode defaults.
+# K=1 M=1 requires at least 2 nodes (K+M unique-node rule).
+NUM_SERVERS ?= 2
 SERVER_K ?= 1
 SERVER_M ?= 1
 SERVER_S3_PORT ?= 8000
