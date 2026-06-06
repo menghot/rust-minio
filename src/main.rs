@@ -10,6 +10,7 @@ mod encoder;
 mod cluster;
 mod dispatcher;
 mod s3_api;
+mod storage;
 mod xl_meta;
 
 #[derive(Parser, Debug)]
@@ -48,6 +49,10 @@ struct Args {
     // server 模式专用：S3 监听端口，默认 8000
     #[arg(long, default_value = "8000")]
     s3_port: u16,
+
+    /// 测试模式：允许 K+M > 节点数（wrap-around），用于单机开发
+    #[arg(long)]
+    test_mode: bool,
 }
 
 #[tokio::main]
@@ -143,7 +148,7 @@ mod coordinator {
             let sender_map = sender_map.clone();
             async move {
                 while let Some((stripe_idx, shards)) = rx_dispatcher.recv().await {
-                    let targets = topology.select_nodes(&obj_id, k + m).unwrap();
+                    let targets = topology.select_addrs(&obj_id, k + m).unwrap();
                     let obj_with_stripe = format!("{}-{}", obj_id, stripe_idx);
                     let senders: Vec<_> = targets.iter().map(|addr| sender_map.get(addr).unwrap().clone()).collect();
                     match dispatcher::dispatch_with_quorum(

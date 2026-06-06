@@ -125,7 +125,7 @@ async fn put_object(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/octet-stream").to_string();
 
-    // Multipart part upload
+    // Multipart part upload — buffer part data for completion assembly
     if let (Some(upload_id), Some(part_str)) = (params.get("uploadId"), params.get("partNumber")) {
         let part_number: usize = part_str.parse().unwrap_or(0);
         let raw = match axum::body::to_bytes(body, usize::MAX).await {
@@ -134,12 +134,11 @@ async fn put_object(
                 format!("<Error><Code>BadRequest</Code><Message>{}</Message></Error>", e)),
         };
         let data = decode_aws_chunked(&raw).unwrap_or_else(|| raw.to_vec());
-        // Buffer part data; dispatch happens at completion
         let part_size = data.len() as u64;
         let etag = format!("{:x}", Md5::digest(&data[..]));
         let mut uploads = state.multipart_uploads.write().await;
         if let Some(upload) = uploads.get_mut(upload_id) {
-            upload.parts.push(MultipartPart { part_number, size: part_size, etag: etag.clone(), data: data.to_vec() });
+            upload.parts.push(MultipartPart { part_number, size: part_size, etag: etag.clone(), data });
         }
         return Response::builder().status(StatusCode::OK).header("ETag", etag).body(Body::empty()).unwrap();
     }
@@ -264,7 +263,7 @@ async fn multipart_handler(
             }
             return Response::builder().status(StatusCode::OK).header("ETag", etag).body(Body::empty()).unwrap();
         }
-        // Complete — assemble parts and dispatch to storage
+        // Complete — assemble parts and dispatch
         let mut uploads = state.multipart_uploads.write().await;
         if let Some(mut upload) = uploads.remove(&upload_id) {
             upload.parts.sort_by_key(|p| p.part_number);
@@ -279,7 +278,7 @@ async fn multipart_handler(
             };
             let s3_key = object_key(&bucket, &key);
             state.write_final_xl_meta(&bucket, &obj_id, &s3_key, size, &etag, &"application/octet-stream").await;
-            let meta = ObjectMeta { obj_id: obj_id.clone(), size, etag: etag.clone(), content_type: "application/octet-stream".into(), last_modified: utc_now() };
+            let meta = ObjectMeta { obj_id, size, etag: etag.clone(), content_type: "application/octet-stream".into(), last_modified: utc_now() };
             state.metadata.write().await.insert(s3_key, meta);
             return xml_resp(StatusCode::OK, format!(
                 "<CompleteMultipartUploadResult><Bucket>{}</Bucket><Key>{}</Key><ETag>{}</ETag></CompleteMultipartUploadResult>",
@@ -422,7 +421,7 @@ impl AppState {
 
         let h = tokio::spawn(async move {
             while let Some((shards, meta_json)) = rx_d.recv().await {
-                let targets = match d_topo.select_nodes(&d_oid, d_k+d_m) {
+                let targets = match d_topo.select_addrs(&d_oid, d_k+d_m) {
                     Ok(t) => t,
                     Err(e) => { let _ = tx_e.try_send(anyhow::anyhow!("{}", e)); return; }
                 };
@@ -456,6 +455,61 @@ impl AppState {
         Ok((total, etag, obj_id))
     }
 
+    /// Stream data into an EXISTING obj_id directory (for multipart parts).
+    /// Encodes and dispatches stripe-by-stripe, appending to part.N files.
+    async fn append_object_stream(
+        &self, bucket: &str, obj_id: &str,
+        mut stream: impl Stream<Item = anyhow::Result<Bytes>> + Unpin,
+        content_type: &str,
+    ) -> anyhow::Result<(u64, String)> {
+        let shard_size: usize = 64 * 1024;
+        let stripe_size = self.k * shard_size;
+        let (tx_d, mut rx_d) = mpsc::channel::<(Vec<Bytes>, Vec<u8>)>(4);
+        let (tx_e, mut rx_e) = mpsc::channel::<anyhow::Error>(1);
+        let d_oid = obj_id.to_string(); let d_bkt = bucket.to_string();
+        let (c_oid, c_bkt) = (d_oid.clone(), d_bkt.clone());
+        let d_topo = self.topology.clone(); let d_snd = self.peer_senders.clone();
+        let d_k = self.k; let d_m = self.m; let d_q = self.min_quorum;
+
+        let h = tokio::spawn(async move {
+            while let Some((shards, meta_json)) = rx_d.recv().await {
+                let targets = match d_topo.select_addrs(&c_oid, d_k+d_m) {
+                    Ok(t) => t,
+                    Err(e) => { let _ = tx_e.try_send(anyhow::anyhow!("{}", e)); return; }
+                };
+                let ow = format!("{}/{}", c_bkt, c_oid);
+                let snd: Vec<_> = targets.iter().map(|a| d_snd.get(a).cloned().expect("snd")).collect();
+                if let Err(e) = dispatcher::dispatch_with_quorum(ow, shards, &snd, d_q, Some(meta_json)).await {
+                    let _ = tx_e.try_send(anyhow::anyhow!("{}", e)); return;
+                }
+            }
+        });
+
+        let mut hasher = Md5::new();
+        let mut total = 0u64;
+        let mut buf: Vec<u8> = Vec::with_capacity(stripe_size);
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| anyhow::anyhow!("body: {}", e))?;
+            hasher.update(&chunk); total += chunk.len() as u64;
+            buf.extend_from_slice(&chunk);
+            while buf.len() >= stripe_size {
+                let shards = self.encoder.encode_stripe(buf.drain(..stripe_size).collect()).await?;
+                let xl = XlMeta::new(d_oid.clone(), String::new(), 0, String::new(), content_type.to_string(),
+                    chrono::Utc::now().to_rfc3339(), self.k, self.m, shard_size, (0..(self.k+self.m)).collect());
+                tx_d.send((shards, xl.to_json_bytes())).await?;
+            }
+        }
+        if !buf.is_empty() {
+            let shards = self.encoder.encode_stripe(buf).await?;
+            let xl = XlMeta::new(d_oid.clone(), String::new(), 0, String::new(), content_type.to_string(),
+                chrono::Utc::now().to_rfc3339(), self.k, self.m, shard_size, (0..(self.k+self.m)).collect());
+            tx_d.send((shards, xl.to_json_bytes())).await?;
+        }
+        drop(tx_d); h.await?;
+        if let Ok(e) = rx_e.try_recv() { anyhow::bail!("{}", e); }
+        Ok((total, format!("{:x}", hasher.finalize())))
+    }
+
     /// Streaming upload with zero-copy `Bytes`. Accepts any `Stream<Bytes>`
     /// (plain HTTP body or AWS-chunked-decoded stream).
     async fn store_object_streaming(
@@ -480,7 +534,7 @@ impl AppState {
 
         let dispatch_handle = tokio::spawn(async move {
             while let Some((stripe_idx, shards, meta_json)) = rx_dispatch.recv().await {
-                let targets = match d_topology.select_nodes(&d_obj_id, d_k + d_m) {
+                let targets = match d_topology.select_addrs(&d_obj_id, d_k + d_m) {
                     Ok(t) => t,
                     Err(e) => { let _ = tx_err.try_send(anyhow::anyhow!("select_nodes: {}", e)); return; }
                 };
