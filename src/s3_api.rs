@@ -10,9 +10,11 @@ use axum::{
     Router,
 };
 use bytes::Bytes;
+use futures::stream::Stream;
 use futures::StreamExt;
 use tokio::sync::{mpsc, RwLock};
 use md5::{Md5, Digest};
+use crate::chunked_decoder::decode_body_stream;
 use crate::cluster::ClusterTopology;
 use crate::encoder::AsyncEcEncoder;
 use crate::dispatcher;
@@ -72,11 +74,18 @@ fn fmt_iso_date(dt: &chrono::DateTime<chrono::Utc>) -> String {
 /// Decode AWS Signature V4 chunked transfer encoding.
 /// Format: `<hex-size>;chunk-signature=<sig>\r\n<data>\r\n`
 /// Terminates with `0;chunk-signature=<sig>\r\n\r\n`
+///
+/// Only triggers when the data starts with hex digits followed by
+/// `;chunk-signature=` — avoids false positives on binary file content.
 fn decode_aws_chunked(raw: &[u8]) -> Option<Vec<u8>> {
-    if raw.is_empty() { return None; }
-    // Detect: first bytes should be hex digits followed by ';'
+    if raw.len() < 20 { return None; } // too short for valid chunked framing
+    // Detect: must start with hex digits followed by ";chunk-signature="
     let first_semi = raw.iter().position(|&b| b == b';')?;
     if !raw[..first_semi].iter().all(|b| b.is_ascii_hexdigit()) { return None; }
+    let sig_marker = b";chunk-signature=";
+    if raw[first_semi..].len() < sig_marker.len() { return None; }
+    if &raw[first_semi..first_semi+sig_marker.len()] != sig_marker { return None; }
+
     let mut out = Vec::with_capacity(raw.len());
     let mut pos = 0;
     while pos < raw.len() {
@@ -135,22 +144,10 @@ async fn put_object(
         return Response::builder().status(StatusCode::OK).header("ETag", etag).body(Body::empty()).unwrap();
     }
 
-    // Buffer entire body and strip AWS chunked encoding framing if present.
-    let t0 = Instant::now();
-    let raw = match axum::body::to_bytes(body, usize::MAX).await {
-        Ok(b) => b,
-        Err(e) => return xml_resp(StatusCode::BAD_REQUEST,
-            format!("<Error><Code>BadRequest</Code><Message>{}</Message></Error>", e)),
-    };
-    let t1 = Instant::now();
-    let data = decode_aws_chunked(&raw).unwrap_or_else(|| raw.to_vec());
-    let t2 = Instant::now();
-    println!("[perf] body_read={:.0}ms  decode={:.0}ms  raw={:.1}MB  clean={:.1}MB",
-        (t1 - t0).as_secs_f64() * 1000.0,
-        (t2 - t1).as_secs_f64() * 1000.0,
-        raw.len() as f64 / 1_048_576.0,
-        data.len() as f64 / 1_048_576.0);
-    match state.store_object_bytes(&bucket, &key, &data, &ct).await {
+    // Streaming zero-copy: decode AWS chunked framing (if any) and
+    // encode/dispatch stripe-by-stripe without buffering the full file.
+    let stream = Box::pin(decode_body_stream(body));
+    match state.store_object_streaming(&bucket, &key, stream, &ct).await {
         Ok((size, etag, obj_id)) => {
             let s3_key = object_key(&bucket, &key);
             state.write_final_xl_meta(&bucket, &obj_id, &s3_key, size, &etag, &ct).await;
@@ -459,11 +456,15 @@ impl AppState {
         Ok((total, etag, obj_id))
     }
 
+    /// Streaming upload with zero-copy `Bytes`. Accepts any `Stream<Bytes>`
+    /// (plain HTTP body or AWS-chunked-decoded stream).
     async fn store_object_streaming(
-        &self, bucket: &str, _key: &str, body: Body, content_type: &str,
+        &self, bucket: &str, _key: &str,
+        mut stream: impl Stream<Item = anyhow::Result<Bytes>> + Unpin,
+        content_type: &str,
     ) -> anyhow::Result<(u64, String, String)> {
+        let t0 = Instant::now();
         let obj_id = uuid::Uuid::new_v4().to_string();
-        let mut stream = body.into_data_stream();
         let shard_size: usize = 64 * 1024;
         let stripe_size = self.k * shard_size;
 
@@ -547,6 +548,7 @@ impl AppState {
     }
 
     async fn read_object_by_obj_id(&self, bucket: &str, obj_id: &str, expected_size: usize) -> Vec<u8> {
+        let t0 = Instant::now();
         let total_shards = self.k + self.m;
         let mut all_shards: Vec<Option<Vec<u8>>> = vec![None; total_shards];
         let mut meta_opt: Option<XlMeta> = None;
@@ -569,14 +571,14 @@ impl AppState {
         let k = meta_opt.as_ref().map(|m| m.erasure.data).unwrap_or(self.k);
         let m = meta_opt.as_ref().map(|m| m.erasure.parity).unwrap_or(self.m);
         let present: Vec<usize> = all_shards.iter().enumerate().filter(|(_,s)| s.is_some()).map(|(i,_)| i).collect();
-        if present.len() < k { return vec![]; }
+        if present.len() < k { println!("[perf] read_obj: NOT_FOUND present={}/{} {:.0}ms", present.len(), k, t0.elapsed().as_secs_f64()*1000.0); return vec![]; }
 
         let size = meta_opt.as_ref().map(|m| m.stat.size as usize).unwrap_or(expected_size);
 
         // K=1 shortcut: any shard IS the data
         if k == 1 {
             if let Some(ref data) = all_shards[present[0]] {
-                let mut r = data.clone(); r.truncate(size); if !r.is_empty() { return r; }
+                let mut r = data.clone(); r.truncate(size); if !r.is_empty() { println!("[perf] read_obj: k1_shortcut size={:.1}MB total={:.0}ms", size as f64/1_048_576.0, t0.elapsed().as_secs_f64()*1000.0); return r; }
             }
         }
 
@@ -605,13 +607,16 @@ impl AppState {
                 }
             }
             r.truncate(size);
-            if !r.is_empty() { return r; }
+            if !r.is_empty() { println!("[perf] read_obj: interleave size={:.1}MB total={:.0}ms", size as f64/1_048_576.0, t0.elapsed().as_secs_f64()*1000.0); return r; }
         }
 
         // EC decode when some data shards missing
+        let t_ec = Instant::now();
         if let Ok(data) = crate::encoder::decode_stripe(&all_shards, k, m, size).await {
-            if !data.is_empty() { return data; }
+            if !data.is_empty() { println!("[perf] read_obj: ec_decode={:.0}ms total={:.0}ms", t_ec.elapsed().as_secs_f64()*1000.0, t0.elapsed().as_secs_f64()*1000.0); return data; }
         }
+        println!("[perf] read_obj: size={:.1}MB total={:.0}ms",
+            expected_size as f64 / 1_048_576.0, t0.elapsed().as_secs_f64()*1000.0);
         vec![]
     }
 }

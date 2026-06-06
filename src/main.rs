@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::collections::HashMap;
 use tokio::sync::mpsc;
 
+mod chunked_decoder;
 mod protocol;
 mod node;
 mod encoder;
