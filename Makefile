@@ -6,13 +6,12 @@ K ?= 2
 M ?= 2
 OBJECT_ID ?= test123
 FILE_SIZE ?= 104857600
-DISK_BASE ?= /tmp/disk
+DISK_BASE ?= /Users/simon/disk
 
-# Server-mode defaults.
-# K=1 M=1 requires at least 2 nodes (K+M unique-node rule).
-NUM_SERVERS ?= 2
-SERVER_K ?= 1
-SERVER_M ?= 1
+# Server-mode defaults: 4 nodes, K=2 M=2 (exactly K+M=4 unique nodes).
+NUM_SERVERS ?= 4
+SERVER_K ?= 2
+SERVER_M ?= 2
 SERVER_S3_PORT ?= 8000
 
 all: build
@@ -72,8 +71,7 @@ start-server: build
 	@echo "Starting $(NUM_SERVERS) server node(s) (K=$(SERVER_K), M=$(SERVER_M))..."
 	@> /tmp/rust-minio-poc-server.pid
 	@for i in $$(seq 1 $(NUM_SERVERS)); do \
-		DISK=$(DISK_BASE)$$i; \
-		mkdir -p $$DISK; \
+		mkdir -p $(DISK_BASE)$$i; \
 		PEER_LIST=; \
 		for j in $$(seq 1 $(NUM_SERVERS)); do \
 			if [ -z "$$PEER_LIST" ]; then \
@@ -82,21 +80,27 @@ start-server: build
 				PEER_LIST="$$PEER_LIST,127.0.0.1:900$$j"; \
 			fi; \
 		done; \
+		DISK_LIST="$(DISK_BASE)$$i"; \
+		for j in $$(seq 1 $(NUM_SERVERS)); do \
+			if [ $$j -ne $$i ]; then \
+				DISK_LIST="$$DISK_LIST,$(DISK_BASE)$$j"; \
+			fi; \
+		done; \
 		S3_PORT=$$(( $(SERVER_S3_PORT) + $$i - 1 )); \
 		nohup cargo run --release -- \
 			--mode server \
 			--node-id node$$i \
 			--port 900$$i \
 			--s3-port $$S3_PORT \
-			--disks $$DISK \
+			--disks $$DISK_LIST \
 			--peers $$PEER_LIST \
 			--k $(SERVER_K) \
 			--m $(SERVER_M) \
 			> /tmp/rust-minio-poc-server$$i.log 2>&1 & \
 		echo $$! >> /tmp/rust-minio-poc-server.pid; \
-		echo "  server$$i: internal=900$$i, S3=$$S3_PORT (disk=$$DISK, pid=$$(tail -1 /tmp/rust-minio-poc-server.pid))"; \
+		echo "  server$$i: internal=900$$i, S3=$$S3_PORT (write=$(DISK_BASE)$$i, read=all, pid=$$(tail -1 /tmp/rust-minio-poc-server.pid))"; \
 	done
-	@sleep 2
+	@sleep 3
 	@echo "Server node(s) started. Logs in /tmp/rust-minio-poc-server*.log"
 	@echo ""
 	@echo "Configure mc:"
@@ -150,7 +154,8 @@ clean:
 	cargo clean
 	rm -rf /tmp/rust-minio-poc-node*.log /tmp/rust-minio-poc-nodes.pid \
 	       /tmp/rust-minio-poc-server*.log /tmp/rust-minio-poc-server.pid \
-	       /tmp/disk* /tmp/test-mc-upload.bin /tmp/test-server-upload.bin
+	       /tmp/disk* /tmp/test-mc-upload.bin /tmp/test-server-upload.bin \
+	       $(DISK_BASE)*
 
 help:
 	@echo "Usage:"
@@ -162,20 +167,20 @@ help:
 	@echo "  make test-upload      - Run coordinator upload (nodes must be running)"
 	@echo "  make full-test        - Start nodes, upload, stop nodes"
 	@echo ""
-	@echo "  Server mode (TCP + S3 HTTP, for mc testing):"
-	@echo "  make start-server     - Start 1 server node (S3 on port 8000)"
+	@echo "  Server mode (TCP + S3 HTTP, for mc testing, default: 4 nodes K=2 M=2):"
+	@echo "  make start-server     - Start $(NUM_SERVERS) server nodes (S3 ports $(SERVER_S3_PORT)-$$(($(SERVER_S3_PORT)+$(NUM_SERVERS)-1)))"
 	@echo "  make stop-server      - Stop server nodes"
-	@echo "  make test-mc          - Start server, run mc put/ls/stat, stop"
-	@echo "  make full-server-test - Start server, full mc workflow, stop"
+	@echo "  make test-mc          - Start servers, run mc put/ls/stat, stop"
+	@echo "  make full-server-test - Start servers, full mc workflow, stop"
 	@echo ""
 	@echo "  make clean            - Remove build artifacts and temp data"
 	@echo ""
 	@echo "Customizable variables:"
 	@echo "  PEERS=$(PEERS)"
 	@echo "  K=$(K)  M=$(M)"
-	@echo "  NUM_SERVERS=$(NUM_SERVERS)   (for server mode)"
-	@echo "  SERVER_K=$(SERVER_K)         (K for server mode)"
-	@echo "  SERVER_M=$(SERVER_M)         (M for server mode)"
+	@echo "  NUM_SERVERS=$(NUM_SERVERS)   (number of server nodes)"
+	@echo "  SERVER_K=$(SERVER_K)         (K data shards)"
+	@echo "  SERVER_M=$(SERVER_M)         (M parity shards, must have K+M <= NUM_SERVERS)"
 	@echo "  SERVER_S3_PORT=$(SERVER_S3_PORT) (first S3 HTTP port)"
 	@echo "  OBJECT_ID=$(OBJECT_ID)"
 	@echo "  FILE_SIZE=$(FILE_SIZE)"

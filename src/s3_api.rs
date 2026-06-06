@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 use axum::{
     body::Body,
     extract::{Path, Query, State},
@@ -29,6 +30,9 @@ pub struct ObjectMeta {
 
 #[derive(Clone, Debug)]
 pub struct MultipartUpload {
+    pub obj_id: String,        // shared obj_id for all parts
+    pub bucket: String,
+    pub key: String,
     pub parts: Vec<MultipartPart>,
 }
 
@@ -38,6 +42,7 @@ pub struct MultipartPart {
     pub part_number: usize,
     pub size: u64,
     pub etag: String,
+    pub data: Vec<u8>,  // buffered part data
 }
 
 pub struct AppState {
@@ -64,6 +69,34 @@ fn fmt_http_date(dt: &chrono::DateTime<chrono::Utc>) -> String {
 fn fmt_iso_date(dt: &chrono::DateTime<chrono::Utc>) -> String {
     dt.format("%Y-%m-%dT%H:%M:%S.000Z").to_string()
 }
+/// Decode AWS Signature V4 chunked transfer encoding.
+/// Format: `<hex-size>;chunk-signature=<sig>\r\n<data>\r\n`
+/// Terminates with `0;chunk-signature=<sig>\r\n\r\n`
+fn decode_aws_chunked(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.is_empty() { return None; }
+    // Detect: first bytes should be hex digits followed by ';'
+    let first_semi = raw.iter().position(|&b| b == b';')?;
+    if !raw[..first_semi].iter().all(|b| b.is_ascii_hexdigit()) { return None; }
+    let mut out = Vec::with_capacity(raw.len());
+    let mut pos = 0;
+    while pos < raw.len() {
+        let semi = raw[pos..].iter().position(|&b| b == b';')?;
+        let hex_size = std::str::from_utf8(&raw[pos..pos+semi]).ok()?;
+        let chunk_size = usize::from_str_radix(hex_size, 16).ok()?;
+        pos += semi;
+        // skip to \r\n after chunk-signature
+        while pos < raw.len() && raw[pos] != b'\r' { pos += 1; }
+        if pos + 1 >= raw.len() || raw[pos+1] != b'\n' { return None; }
+        pos += 2; // skip \r\n
+        if chunk_size == 0 { break; } // final chunk
+        if pos + chunk_size > raw.len() { return None; }
+        out.extend_from_slice(&raw[pos..pos+chunk_size]);
+        pos += chunk_size;
+        if pos + 1 < raw.len() && raw[pos] == b'\r' && raw[pos+1] == b'\n' { pos += 2; }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
 fn xml_resp(status: StatusCode, body: String) -> Response {
     Response::builder().status(status)
         .header(header::CONTENT_TYPE, "application/xml")
@@ -86,22 +119,38 @@ async fn put_object(
     // Multipart part upload
     if let (Some(upload_id), Some(part_str)) = (params.get("uploadId"), params.get("partNumber")) {
         let part_number: usize = part_str.parse().unwrap_or(0);
-        let data = match axum::body::to_bytes(body, usize::MAX).await {
+        let raw = match axum::body::to_bytes(body, usize::MAX).await {
             Ok(b) => b,
             Err(e) => return xml_resp(StatusCode::BAD_REQUEST,
                 format!("<Error><Code>BadRequest</Code><Message>{}</Message></Error>", e)),
         };
+        let data = decode_aws_chunked(&raw).unwrap_or_else(|| raw.to_vec());
+        // Buffer part data; dispatch happens at completion
         let part_size = data.len() as u64;
         let etag = format!("{:x}", Md5::digest(&data[..]));
         let mut uploads = state.multipart_uploads.write().await;
         if let Some(upload) = uploads.get_mut(upload_id) {
-            upload.parts.push(MultipartPart { part_number, size: part_size, etag: etag.clone() });
+            upload.parts.push(MultipartPart { part_number, size: part_size, etag: etag.clone(), data: data.to_vec() });
         }
         return Response::builder().status(StatusCode::OK).header("ETag", etag).body(Body::empty()).unwrap();
     }
 
-    // Streaming upload
-    match state.store_object_streaming(&bucket, &key, body, &ct).await {
+    // Buffer entire body and strip AWS chunked encoding framing if present.
+    let t0 = Instant::now();
+    let raw = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(b) => b,
+        Err(e) => return xml_resp(StatusCode::BAD_REQUEST,
+            format!("<Error><Code>BadRequest</Code><Message>{}</Message></Error>", e)),
+    };
+    let t1 = Instant::now();
+    let data = decode_aws_chunked(&raw).unwrap_or_else(|| raw.to_vec());
+    let t2 = Instant::now();
+    println!("[perf] body_read={:.0}ms  decode={:.0}ms  raw={:.1}MB  clean={:.1}MB",
+        (t1 - t0).as_secs_f64() * 1000.0,
+        (t2 - t1).as_secs_f64() * 1000.0,
+        raw.len() as f64 / 1_048_576.0,
+        data.len() as f64 / 1_048_576.0);
+    match state.store_object_bytes(&bucket, &key, &data, &ct).await {
         Ok((size, etag, obj_id)) => {
             let s3_key = object_key(&bucket, &key);
             state.write_final_xl_meta(&bucket, &obj_id, &s3_key, size, &etag, &ct).await;
@@ -200,7 +249,9 @@ async fn multipart_handler(
 ) -> Response {
     if params.contains_key("uploads") && params.len() == 1 {
         let upload_id = uuid::Uuid::new_v4().to_string();
-        state.multipart_uploads.write().await.insert(upload_id.clone(), MultipartUpload { parts: Vec::new() });
+        let obj_id = uuid::Uuid::new_v4().to_string();
+        state.multipart_uploads.write().await.insert(upload_id.clone(), MultipartUpload {
+            obj_id, bucket: bucket.clone(), key: key.clone(), parts: Vec::new() });
         return xml_resp(StatusCode::OK, format!(
             "<InitiateMultipartUploadResult><Bucket>{}</Bucket><Key>{}</Key><UploadId>{}</UploadId></InitiateMultipartUploadResult>",
             bucket, key, upload_id));
@@ -212,39 +263,31 @@ async fn multipart_handler(
             let etag = format!("{:x}", Md5::digest(&body[..]));
             let mut uploads = state.multipart_uploads.write().await;
             if let Some(upload) = uploads.get_mut(&upload_id) {
-                upload.parts.push(MultipartPart { part_number, size: part_size, etag: etag.clone() });
+                upload.parts.push(MultipartPart { part_number, size: part_size, etag: etag.clone(), data: body.to_vec() });
             }
             return Response::builder().status(StatusCode::OK).header("ETag", etag).body(Body::empty()).unwrap();
         }
-        // Complete
-        let uploads = state.multipart_uploads.read().await;
-        let total_size: u64 = uploads.get(&upload_id).map(|u| u.parts.iter().map(|p| p.size).sum()).unwrap_or(body.len() as u64);
-        drop(uploads);
-        let etag = format!("{:x}", Md5::digest(&body[..]));
-        let obj_id = uuid::Uuid::new_v4().to_string();
-        let s3_key = object_key(&bucket, &key);
-        let meta = ObjectMeta { obj_id: obj_id.clone(), size: total_size, etag: etag.clone(), content_type: "application/octet-stream".into(), last_modified: utc_now() };
-        state.metadata.write().await.insert(s3_key, meta);
-        state.multipart_uploads.write().await.remove(&upload_id);
-        // Write xl.meta for multipart
-        if let Some(disk) = state.disk_paths.first() {
-            let obj_dir = PathBuf::from(disk).join(&bucket).join(&obj_id);
-            if let Err(e) = tokio::fs::create_dir_all(&obj_dir).await {
-                eprintln!("multipart xl.meta: mkdir failed {:?}: {}", obj_dir, e);
-            } else {
-                let s3k = object_key(&bucket, &key);
-                let xl = XlMeta::new(obj_id, s3k, total_size, etag.clone(), "application/octet-stream".into(),
-                    chrono::Utc::now().to_rfc3339(), state.k, state.m, 64*1024, (0..(state.k+state.m)).collect());
-                if let Ok(json) = serde_json::to_vec_pretty(&xl) {
-                    if let Err(e) = tokio::fs::write(obj_dir.join("xl.meta"), &json).await {
-                        eprintln!("multipart xl.meta: write failed: {}", e);
-                    }
-                }
-            }
+        // Complete — assemble parts and dispatch to storage
+        let mut uploads = state.multipart_uploads.write().await;
+        if let Some(mut upload) = uploads.remove(&upload_id) {
+            upload.parts.sort_by_key(|p| p.part_number);
+            let mut full_data = Vec::new();
+            for p in &upload.parts { full_data.extend_from_slice(&p.data); }
+            drop(uploads);
+
+            let (size, etag, obj_id) = match state.store_object_bytes(&bucket, &key, &full_data, &"application/octet-stream").await {
+                Ok(v) => v,
+                Err(e) => return xml_resp(StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("<Error><Code>InternalError</Code><Message>{}</Message></Error>", e)),
+            };
+            let s3_key = object_key(&bucket, &key);
+            state.write_final_xl_meta(&bucket, &obj_id, &s3_key, size, &etag, &"application/octet-stream").await;
+            let meta = ObjectMeta { obj_id: obj_id.clone(), size, etag: etag.clone(), content_type: "application/octet-stream".into(), last_modified: utc_now() };
+            state.metadata.write().await.insert(s3_key, meta);
+            return xml_resp(StatusCode::OK, format!(
+                "<CompleteMultipartUploadResult><Bucket>{}</Bucket><Key>{}</Key><ETag>{}</ETag></CompleteMultipartUploadResult>",
+                bucket, key, etag));
         }
-        return xml_resp(StatusCode::OK, format!(
-            "<CompleteMultipartUploadResult><Bucket>{}</Bucket><Key>{}</Key><ETag>{}</ETag></CompleteMultipartUploadResult>",
-            bucket, key, etag));
     }
     Response::builder().status(StatusCode::NO_CONTENT).body(Body::empty()).unwrap()
 }
@@ -299,7 +342,13 @@ impl AppState {
                     let _ = req.reply.send(Err(anyhow::anyhow!("mkdir: {}", e))); continue;
                 }
                 let part_path = obj_dir.join(format!("part.{}", req.shard_index));
-                if let Err(e) = tokio::fs::write(&part_path, &req.data).await {
+                // APPEND: each stripe appends to part.N (not overwrite)
+                let wr = async {
+                    let mut f = tokio::fs::OpenOptions::new().create(true).append(true).open(&part_path).await?;
+                    tokio::io::AsyncWriteExt::write_all(&mut f, &req.data).await?;
+                    Ok::<_, anyhow::Error>(())
+                }.await;
+                if let Err(e) = wr {
                     eprintln!("本地写入: 写分片失败: {}", e);
                     let _ = req.reply.send(Err(anyhow::anyhow!("write shard: {}", e))); continue;
                 }
@@ -354,6 +403,60 @@ impl AppState {
         }
         if !map.is_empty() { println!("从磁盘加载了 {} 个对象的元数据", map.len()); }
         map
+    }
+
+    /// Store from bytes slice — works with any HTTP transfer encoding
+    /// because the body is already fully buffered by the caller.
+    async fn store_object_bytes(&self, bucket: &str, _key: &str, data: &[u8], content_type: &str) -> anyhow::Result<(u64, String, String)> {
+        let t0 = Instant::now();
+        let obj_id = uuid::Uuid::new_v4().to_string();
+        let shard_size: usize = 64 * 1024;
+        let stripe_size = self.k * shard_size;
+        let total_stripes = (data.len() + stripe_size - 1) / stripe_size;
+        let total = data.len() as u64;
+        let s3_key = object_key(bucket, _key);
+        let mut hasher = Md5::new(); hasher.update(data);
+
+        let (tx_d, mut rx_d) = mpsc::channel::<(Vec<Bytes>, Vec<u8>)>(4);
+        let (tx_e, mut rx_e) = mpsc::channel::<anyhow::Error>(1);
+        let d_oid = obj_id.clone(); let d_bkt = bucket.to_string();
+        let d_topo = self.topology.clone(); let d_snd = self.peer_senders.clone();
+        let d_k = self.k; let d_m = self.m; let d_q = self.min_quorum;
+
+        let h = tokio::spawn(async move {
+            while let Some((shards, meta_json)) = rx_d.recv().await {
+                let targets = match d_topo.select_nodes(&d_oid, d_k+d_m) {
+                    Ok(t) => t,
+                    Err(e) => { let _ = tx_e.try_send(anyhow::anyhow!("{}", e)); return; }
+                };
+                let ow = format!("{}/{}", d_bkt, d_oid);
+                let snd: Vec<_> = targets.iter().map(|a| d_snd.get(a).cloned().expect("snd")).collect();
+                if let Err(e) = dispatcher::dispatch_with_quorum(ow, shards, &snd, d_q, Some(meta_json)).await {
+                    let _ = tx_e.try_send(anyhow::anyhow!("{}", e)); return;
+                }
+            }
+        });
+
+        let mut off = 0usize;
+        while off + stripe_size <= data.len() {
+            let shards = self.encoder.encode_stripe(data[off..off+stripe_size].to_vec()).await?;
+            let xl = XlMeta::new(obj_id.clone(), s3_key.clone(), 0, String::new(), content_type.to_string(),
+                chrono::Utc::now().to_rfc3339(), self.k, self.m, shard_size, (0..(self.k+self.m)).collect());
+            tx_d.send((shards, xl.to_json_bytes())).await?; off += stripe_size;
+        }
+        if off < data.len() {
+            let shards = self.encoder.encode_stripe(data[off..].to_vec()).await?;
+            let xl = XlMeta::new(obj_id.clone(), s3_key.clone(), 0, String::new(), content_type.to_string(),
+                chrono::Utc::now().to_rfc3339(), self.k, self.m, shard_size, (0..(self.k+self.m)).collect());
+            tx_d.send((shards, xl.to_json_bytes())).await?;
+        }
+        drop(tx_d); h.await?;
+        if let Ok(e) = rx_e.try_recv() { anyhow::bail!("{}", e); }
+        let etag = format!("{:x}", hasher.finalize());
+        println!("[perf] ec_encode: size={:.1}MB stripes={}  total={:.0}ms",
+            data.len() as f64 / 1_048_576.0, total_stripes,
+            t0.elapsed().as_secs_f64() * 1000.0);
+        Ok((total, etag, obj_id))
     }
 
     async fn store_object_streaming(
@@ -477,6 +580,35 @@ impl AppState {
             }
         }
 
+        // Interleave stripe-by-stripe: each part.N = [s0_shardN, s1_shardN, ...]
+        // Must reconstruct: s0_shard0+s0_shard1 + s1_shard0+s1_shard1 + ...
+        if (0..k).all(|i| all_shards[i].is_some()) {
+            let block = meta_opt.as_ref().map(|m| m.erasure.block_size).unwrap_or(64*1024);
+            let shard_len = all_shards[0].as_ref().unwrap().len();
+            let full = shard_len / block;
+            let rem = shard_len % block;
+            let mut r = Vec::with_capacity(size);
+            for si in 0..full {
+                for di in 0..k {
+                    let s = si * block;
+                    r.extend_from_slice(&all_shards[di].as_ref().unwrap()[s..s+block]);
+                }
+            }
+            if rem > 0 {
+                for di in 0..k {
+                    let s = full * block;
+                    if let Some(ref d) = all_shards[di] {
+                        if s < d.len() {
+                            r.extend_from_slice(&d[s..std::cmp::min(s+rem, d.len())]);
+                        }
+                    }
+                }
+            }
+            r.truncate(size);
+            if !r.is_empty() { return r; }
+        }
+
+        // EC decode when some data shards missing
         if let Ok(data) = crate::encoder::decode_stripe(&all_shards, k, m, size).await {
             if !data.is_empty() { return data; }
         }

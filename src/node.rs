@@ -1,4 +1,5 @@
 use tokio::net::TcpListener;
+use tokio::io::AsyncWriteExt;
 use tokio_util::codec::{FramedRead, LengthDelimitedCodec};
 use futures::StreamExt;
 use std::path::PathBuf;
@@ -82,9 +83,11 @@ async fn handle_connection(
         let obj_dir = PathBuf::from(disk).join(bucket).join(obj_id);
         tokio::fs::create_dir_all(&obj_dir).await?;
 
-        // Write shard data: part.<index>
+        // Write shard data (APPEND — each stripe adds to part.<index>)
         let part_path = obj_dir.join(format!("part.{}", header.shard_index));
-        tokio::fs::write(&part_path, &shard_data).await?;
+        tokio::fs::OpenOptions::new()
+            .create(true).append(true).open(&part_path).await?
+            .write_all(&shard_data).await?;
 
         // Write xl.meta if metadata was included with this shard
         if let Some(ref m) = meta {
